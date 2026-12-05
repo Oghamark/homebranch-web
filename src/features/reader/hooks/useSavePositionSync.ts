@@ -33,7 +33,7 @@ export function useSavePositionSync(bookId: string, format: BookFormatType, devi
             timerRef.current = setTimeout(async () => {
                 if (savesEnabledRef && !savesEnabledRef.current) return;
                 try {
-                    const accepted = await savePosition(bookId, {position: cloudSerialized, deviceName, percentage, ...(location ? {location} : {})});
+                    const accepted = await savePosition(bookId, {position: cloudSerialized, deviceName, percentage, format, ...(location ? {location} : {})});
                     if (format === "EPUB" && sequenceRef.current === sequence) storePositionSyncState(bookId, {revision: accepted?.revision ?? undefined, pending: false, location});
                     if (failedRef.current) {
                         failedRef.current = false;
@@ -58,7 +58,7 @@ export function useSavePositionSync(bookId: string, format: BookFormatType, devi
             const cloudSerialized = serializeLocatorForCloud(locator, resourceBaseRef?.current);
             const location = locationRef?.current;
             if (format === "EPUB") storePositionSyncState(bookId, {...getPositionSyncState(bookId), pending: true, location});
-            const accepted = await savePosition(bookId, {position: cloudSerialized, deviceName, percentage, ...(location ? {location} : {})});
+            const accepted = await savePosition(bookId, {position: cloudSerialized, deviceName, percentage, format, ...(location ? {location} : {})});
             if (format === "EPUB" && sequenceRef.current === sequence) storePositionSyncState(bookId, {revision: accepted?.revision ?? undefined, pending: false, location});
         },
         [bookId, deviceName, format],

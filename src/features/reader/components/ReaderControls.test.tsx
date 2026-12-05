@@ -12,6 +12,7 @@ import readerTheme, {setScroll} from "../store/readerThemeSlice";
 import {BookReader} from "./BookReader";
 import {getReaderControlColors} from "./ReaderUI";
 import {getThemeColors} from "../types/ReaderTheme";
+import {saveLocatorLocal} from "../utils/savedPositionState";
 
 vi.hoisted(() => {
     for (const name of ["localStorage", "sessionStorage"]) {
@@ -198,6 +199,16 @@ describe("reader control preservation", () => {
         expect(screen.getByText("110%")).toBeVisible();
         expect(engine.pdfMounted).toHaveBeenCalledOnce();
         await waitFor(() => expect(engine.saved).toHaveBeenCalledOnce(), {timeout: 2000});
+    });
+
+    it("restores the PDF snapshot rather than interpreting the local EPUB position as a page number", async () => {
+        saveLocatorLocal(book.id, new Locator({href: "chapter.xhtml", type: "application/xhtml+xml",
+            locations: new LocatorLocations({position: 6})}));
+        engine.getSaved.mockResolvedValue({position: JSON.stringify(new Locator({
+            href: "fixture.pdf", type: "application/pdf", locations: new LocatorLocations({position: 3}),
+        }).serialize())});
+        renderReader("PDF");
+        await waitFor(() => expect(screen.getByTestId("pdf-page")).toHaveTextContent("PDF page 3"));
     });
 
     it("leaves the publication colors unchanged in all three reader themes", () => {

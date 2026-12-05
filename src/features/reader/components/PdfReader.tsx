@@ -193,7 +193,7 @@ export function PdfReader({book, format}: PdfReaderProps) {
         if (!isClient) return;
 
         let cancelled = false;
-        void getSavedPosition(book.id)
+        void getSavedPosition(book.id, format)
             .then((savedPosition) => {
                 if (cancelled) return;
                 setServerSavedPosition(savedPosition);
@@ -206,13 +206,13 @@ export function PdfReader({book, format}: PdfReaderProps) {
         return () => {
             cancelled = true;
         };
-    }, [book.id, isClient]);
+    }, [book.id, format, isClient]);
 
     useEffect(() => {
         if (!numPages || !hasLoadedServerPosition || hasResolvedInitialPageRef.current) return;
 
         const localLocator = getStoredLocator(book.id);
-        const localPage = localLocator?.locations?.position;
+        const localPage = localLocator?.type === "application/pdf" ? localLocator.locations.position : undefined;
 
         let serverLocator: Locator | null = null;
         try {

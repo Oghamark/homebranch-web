@@ -26,6 +26,8 @@ import type { BookModel, BookFormatType } from "@/entities/book";
 import { config } from "@/shared";
 import { getSavedPosition, savePosition } from "../api/savedPositionApi";
 import { useDeviceName } from "../hooks/useDeviceName";
+import { audioChapterTime } from "../utils/chapterSync";
+import type { ChapterSync } from "../types/SavedPosition";
 
 interface AudioReaderProps {
   book: BookModel;
@@ -83,6 +85,8 @@ export function AudioReader({ book, format }: AudioReaderProps) {
   const hasRestoredPositionRef = useRef(false);
   const deviceName = useDeviceName();
   const [error, setError] = useState<string | null>(null);
+  const [syncMessage, setSyncMessage] = useState("");
+  const pendingChapterSyncRef = useRef<ChapterSync | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -126,6 +130,28 @@ export function AudioReader({ book, format }: AudioReaderProps) {
       }))
     : [];
 
+  function restoreChapterSync() {
+    const sync = pendingChapterSyncRef.current;
+    const audio = audioRef.current;
+    if (!sync || !audio || !Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    const sourceFormat = book.formats?.find(item => item.format === sync.sourceFormat);
+    const targetFormat = book.formats?.find(item => item.format === format);
+    const chapter = sync.source?.chapter;
+    const time = chapter && sync.source?.formatId === sourceFormat?.id
+      ? audioChapterTime(chapter, targetFormat?.audioChapters ?? [], audio.duration) : null;
+    pendingChapterSyncRef.current = null;
+    if (time === null) {
+      setSyncMessage("Chapter synchronization unavailable. Kept this audiobook's last listening position.");
+    } else {
+      audio.currentTime = time;
+      setCurrentTime(time);
+      pendingSeekRef.current = null;
+      pendingTrackRef.current = null;
+      setSyncMessage(`Synced approximately ${Math.round(chapter!.progression * 100)}% through "${chapter!.title}" from EPUB.`);
+    }
+    hasRestoredPositionRef.current = true;
+  }
+
   useEffect(() => {
     if (resumePlaybackRef.current && audioRef.current) {
       resumePlaybackRef.current = false;
@@ -137,9 +163,18 @@ export function AudioReader({ book, format }: AudioReaderProps) {
 
   useEffect(() => {
     let cancelled = false;
-    getSavedPosition(book.id)
+    hasRestoredPositionRef.current = false;
+    pendingChapterSyncRef.current = null;
+    pendingSeekRef.current = null;
+    pendingTrackRef.current = null;
+    setSyncMessage("");
+    getSavedPosition(book.id, format)
       .then((position) => {
-        if (cancelled || !position) return;
+        if (cancelled) return;
+        if (!position) {
+          hasRestoredPositionRef.current = true;
+          return;
+        }
         const audioPosition = parseAudioPosition(position.position);
         if (audioPosition) {
           const track = Math.min(audioPosition.track ?? 0, trackCount - 1);
@@ -159,22 +194,22 @@ export function AudioReader({ book, format }: AudioReaderProps) {
             pendingTrackRef.current = null;
           }
         }
+        pendingChapterSyncRef.current = position.chapterSync ?? null;
+        restoreChapterSync();
+        if (!pendingChapterSyncRef.current) hasRestoredPositionRef.current = true;
       })
       .catch(() => {
         if (!cancelled)
           setError("Could not restore the saved listening position.");
-      })
-      .finally(() => {
-        hasRestoredPositionRef.current = true;
       });
     return () => {
       cancelled = true;
     };
-  }, [book.id, trackCount]);
+  }, [book.id, format, trackCount]);
 
   const saveCurrentPosition = useCallback(async () => {
     const audio = audioRef.current;
-    if (!audio || !Number.isFinite(audio.duration) || audio.duration <= 0)
+    if (!hasRestoredPositionRef.current || !audio || !Number.isFinite(audio.duration) || audio.duration <= 0)
       return;
     try {
       await savePosition(book.id, {
@@ -184,6 +219,8 @@ export function AudioReader({ book, format }: AudioReaderProps) {
           time: audio.currentTime,
         }),
         deviceName,
+        format,
+        ...(format === "M4B" ? { audioDuration: audio.duration } : {}),
         percentage: Math.min(
           0.999,
           (currentTrack + audio.currentTime / audio.duration) / trackCount
@@ -192,7 +229,7 @@ export function AudioReader({ book, format }: AudioReaderProps) {
     } catch {
       setError("Listening position could not be synced.");
     }
-  }, [book.id, currentTrack, deviceName, trackCount]);
+  }, [book.id, format, currentTrack, deviceName, trackCount]);
 
   const handleTimeUpdate = () => {
     const audio = audioRef.current;
@@ -617,6 +654,7 @@ export function AudioReader({ book, format }: AudioReaderProps) {
           </Stack>
         </Grid>
 
+        {syncMessage && <Text fontSize="sm" role="status" textAlign="center">{syncMessage}</Text>}
         {error && (
           <Text color="fg.error" fontSize="sm" role="status" textAlign="center">
             {error}
@@ -651,6 +689,7 @@ export function AudioReader({ book, format }: AudioReaderProps) {
           } else {
             setCurrentTime(audio.currentTime);
           }
+          restoreChapterSync();
         }}
         onTimeUpdate={handleTimeUpdate}
         onEnded={() => {
