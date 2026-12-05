@@ -1,5 +1,7 @@
 import {axiosInstance} from "@/shared/api/axios";
 import type {SavedPosition, SavePositionRequest} from "../types/SavedPosition";
+import type {BookFormatType} from "@/entities/book";
+import {selectFormatPosition} from "../utils/chapterSync";
 
 function getUserId(): string {
     const userId = sessionStorage.getItem("user_id");
@@ -19,11 +21,12 @@ export async function getReadingBookIds(): Promise<string[]> {
     return response.data;
 }
 
-export async function getSavedPosition(bookId: string): Promise<SavedPosition | null> {
+export async function getSavedPosition(bookId: string, format?: BookFormatType): Promise<SavedPosition | null> {
     const userId = getUserId();
     try {
         const response = await axiosInstance.get(`/users/${userId}/saved-positions/${bookId}`);
-        return response.data as SavedPosition;
+        const saved = response.data as SavedPosition;
+        return format ? selectFormatPosition(saved, format) : saved;
     } catch (error: any) {
         if (error.response?.status === 404) return null;
         throw error;

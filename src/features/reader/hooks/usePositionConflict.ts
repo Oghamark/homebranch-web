@@ -94,9 +94,10 @@ export function usePositionConflict(
         async function check() {
             try {
                 setPositionError("");
-                const [serverPos, cross] = await Promise.all([getSavedPosition(bookId), getCrossReaderProgress(bookId)]);
+                const [serverPos, cross] = await Promise.all([getSavedPosition(bookId, "EPUB"), getCrossReaderProgress(bookId)]);
                 if (cancelled) return;
-                const localLocator = getStoredLocator(bookId);
+                const storedLocal = getStoredLocator(bookId);
+                const localLocator = storedLocal?.type === "application/xhtml+xml" || storedLocal?.type === "text/html" ? storedLocal : null;
                 const localTime = getStoredPositionTime(bookId);
                 const localState = getPositionSyncState(bookId);
                 const acceptedTime = cross ? Date.parse(cross.updatedAt) : NaN;

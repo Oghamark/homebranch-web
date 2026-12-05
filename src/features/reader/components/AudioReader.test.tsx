@@ -38,6 +38,57 @@ function setup(format: "MP3" | "M4B" = "MP3", audioBook: BookModel = book) {
 }
 
 describe("audio controls preserve media behavior", () => {
+    it("does not overwrite cloud progress when restoration fails", async () => {
+        api.get.mockRejectedValue(new Error("offline"));
+        const {audio} = setup();
+        await screen.findByText("Could not restore the saved listening position.");
+        fireEvent.pause(audio);
+        fireEvent(window, new Event("pagehide"));
+        expect(api.save).not.toHaveBeenCalled();
+    });
+    it("restores EPUB chapter progress into M4B time and saves format-aware audio progress", async () => {
+        const chapterBook: BookModel = {...book, formats: [
+            {id: "epub", format: "EPUB", fileName: "book.epub"},
+            {id: "m4b", format: "M4B", fileName: "book.m4b", audioChapters: [
+                {title: "Opening", startTime: 0}, {title: "Chapter II: The Door", startTime: 30},
+                {title: "Ending", startTime: 90},
+            ]},
+        ]};
+        api.get.mockResolvedValue({
+            position: '{"type":"audio","time":10}',
+            chapterSync: {sourceFormat: "EPUB", source: {
+                formatId: "epub", chapter: {title: "The Door", progression: 0.25},
+            }},
+        });
+        const {audio} = setup("M4B", chapterBook);
+        await waitFor(() => expect(audio.currentTime).toBe(45));
+        expect(screen.getByText(/Synced approximately 25%/)).toBeVisible();
+        fireEvent.pause(audio);
+        await waitFor(() => expect(api.save).toHaveBeenCalledWith("audio", expect.objectContaining({
+            format: "M4B", audioDuration: 120, position: '{"type":"audio","track":0,"time":45}',
+        })));
+    });
+
+    it.each([
+        {chapters: [{title: "Missing", startTime: 30}]},
+        {chapters: [{title: "The Door", startTime: 30}, {title: "Chapter II: The Door", startTime: 90}]},
+    ])("keeps the audiobook's last time when chapter titles cannot be matched uniquely", async ({chapters}) => {
+        const chapterBook: BookModel = {...book, formats: [
+            {id: "epub", format: "EPUB", fileName: "book.epub"},
+            {id: "m4b", format: "M4B", fileName: "book.m4b", audioChapters: chapters},
+        ]};
+        api.get.mockResolvedValue({
+            position: '{"type":"audio","time":15}',
+            chapterSync: {sourceFormat: "EPUB", source: {
+                formatId: "epub", chapter: {title: "The Door", progression: 0.5},
+            }},
+        });
+        const {audio} = setup("M4B", chapterBook);
+        await screen.findByText(/Chapter synchronization unavailable/);
+        fireEvent.loadedMetadata(audio);
+        expect(audio.currentTime).toBe(15);
+    });
+
     it("restores, seeks, skips, pauses and retains the audio element through app theme changes", async () => {
         api.get.mockResolvedValue({position: JSON.stringify({type: "audio", track: 0, time: 30})});
         const {audio, play, pause, changeTheme, container} = setup();

@@ -10,7 +10,7 @@ import type { BookModel } from "@/entities/book/model/BookModel";
 import type {BookFormatType} from "@/entities/book/model/bookFormats";
 import { getSavedPosition } from "../api/savedPositionApi";
 import { getStoredLocator } from "@/features/reader";
-import {getPositionSyncState, storePositionSyncState} from "../utils/savedPositionState";
+import {getPositionSyncState, saveLocatorLocal, storePositionSyncState} from "../utils/savedPositionState";
 import { deserializeLocatorFromCloud } from "@/features/reader";
 import {approximateProgressLocator} from "../utils/approximateProgress";
 import {resourceHref} from "../utils/annotationCodec";
@@ -20,6 +20,8 @@ import type {CanonicalText} from "../utils/portableLocation";
 import {approximateChapterPage, canonicalHref, canonicalText, capturePortableLocation, compatibleLocation, firstVisibleOffset, passageLocator, passageOffset, portableLabel, preciseLocatorMatches, precisePublicationMatches, resolvePortableTarget, textLocator, verifiedResource, withPublicationIdentity} from "../utils/portableLocation";
 import ToastFactory from "@/shared/lib/toast/toast";
 import {hasPreciseTarget, LogicalReadingFocus} from "../utils/logicalReadingFocus";
+import {epubChapterTarget} from "../utils/chapterSync";
+import {getStoredPositionTime} from "../utils/savedPositionState";
 
 const CHAPTER_TRANSITION_TIMEOUT_MS = 8000;
 const MOBILE_BOUNDARY_SWIPE_TRIGGER_RATIO = 0.12;
@@ -339,8 +341,10 @@ export function useEpubNavigator(
                 positionsRef.current = positions;
                 resourceBaseRef.current = manifest.baseURL;
 
-                const savedPosition = await getSavedPosition(book.id).catch(() => null);
-                const localLocator = getStoredLocator(book.id);
+                const savedPosition = await getSavedPosition(book.id, format).catch(() => null);
+                if (cancelled) return;
+                const storedLocal = getStoredLocator(book.id);
+                const localLocator = storedLocal?.type === "application/xhtml+xml" || storedLocal?.type === "text/html" ? storedLocal : null;
                 const cloudLocator = savedPosition?.position
                     ? deserializeLocatorFromCloud(savedPosition.position, manifest.baseURL)
                     : undefined
@@ -367,16 +371,61 @@ export function useEpubNavigator(
                     });
                 };
 
-                let storedLocator = localLocator ?? cloudLocator;
+                const fallbackLocator = localLocator ?? cloudLocator;
+                let storedLocator = fallbackLocator;
+                let chapterSyncRestored = false;
+                const chapterSync = savedPosition?.chapterSync;
+                if (chapterSync) {
+                    const chapter = chapterSync.source?.chapter;
+                    const sourceFormat = book.formats?.find(item => item.format === chapterSync.sourceFormat);
+                    const localTime = getStoredPositionTime(book.id);
+                    const hasNewerLocalWork = getPositionSyncState(book.id).pending
+                        || (!!localLocator && localTime !== null && localTime >= Date.parse(chapterSync.updatedAt));
+                    const target = !hasNewerLocalWork && chapter && map
+                        && chapterSync.source?.formatId === sourceFormat?.id ? epubChapterTarget(chapter, map) : null;
+                    let mapped: Locator | null = null;
+                    try {
+                        if (target && map) {
+                            const load = async (href: string) => {
+                                const link = readingOrderItems.find(item => canonicalHref(item.href, manifest.baseURL ?? "") === href);
+                                const html = link ? await publication.get(link).readAsString() : undefined;
+                                return html ? canonicalText(new DOMParser().parseFromString(html, "text/html")) : null;
+                            };
+                            const index = await load(target.resource.href);
+                            const boundary = map.resources.find(item => item.href === target.chapter.href);
+                            const boundaryIndex = boundary?.href === target.resource.href ? index : boundary ? await load(boundary.href) : null;
+                            const position = positions.find(item => canonicalHref(item.href, manifest.baseURL ?? "") === target.resource.href);
+                            if (index && boundary && boundaryIndex && position && verifiedResource(map, target.resource, index)
+                                && verifiedResource(map, boundary, boundaryIndex)) {
+                                mapped = textLocator(position, index, target.offset, {
+                                    start: Math.max(0, target.chapter.start - target.resource.start),
+                                    end: Math.min(index.text.length, target.chapter.end - target.resource.start),
+                                });
+                            }
+                        }
+                    } catch (error) {
+                        if (!cancelled) ToastFactory({message: `Unable to load the synchronized chapter: ${error instanceof Error ? error.message : "resource unavailable"}.`, type: "warning"});
+                    }
+                    if (cancelled) return;
+                    if (mapped && map) {
+                        storedLocator = withPublicationIdentity(mapped, map);
+                        chapterSyncRestored = true;
+                    } else {
+                        ToastFactory({message: "Chapter synchronization unavailable. Kept this EPUB's last reading position.", type: "warning"});
+                    }
+                }
                 if (storedLocator?.text?.highlight) {
                     const href = canonicalHref(storedLocator.href, manifest.baseURL ?? "");
                     const link = readingOrderItems.find(item => canonicalHref(item.href, manifest.baseURL ?? "") === href);
                     const html = link ? await publication.get(link).readAsString() : undefined;
                     if (!html || !precisePublicationMatches(storedLocator, map) || !preciseLocatorMatches(new DOMParser().parseFromString(html, "text/html"), storedLocator)
-                        || (!localLocator && savedPosition?.location && (!map || !compatibleLocation(map, savedPosition.location)))) {
-                        ToastFactory({message: "Saved passage could not be verified. Only approximate resource progress is available.", type: "warning"});
-                        storedLocator = new Locator({href: storedLocator.href, type: storedLocator.type, title: storedLocator.title,
+                        || (!chapterSyncRestored && !localLocator && savedPosition?.location && (!map || !compatibleLocation(map, savedPosition.location)))) {
+                        ToastFactory({message: chapterSyncRestored
+                            ? "Chapter synchronization unavailable. Kept this EPUB's last reading position."
+                            : "Saved passage could not be verified. Only approximate resource progress is available.", type: "warning"});
+                        storedLocator = chapterSyncRestored ? fallbackLocator : new Locator({href: storedLocator.href, type: storedLocator.type, title: storedLocator.title,
                             locations: new LocatorLocations({progression: storedLocator.locations.progression, totalProgression: storedLocator.locations.totalProgression})});
+                        chapterSyncRestored = false;
                     }
                 }
                 const initialLocator: Locator = storedLocator
@@ -776,6 +825,7 @@ export function useEpubNavigator(
 
                 navigatorRef.current = nav;
                 await nav.load();
+                if (cancelled) return;
                 let reanchoring = false;
                 let reanchorAgain = false;
                 const reanchor = async () => {
@@ -811,9 +861,36 @@ export function useEpubNavigator(
                 reanchorFocusRef.current = reanchor;
                 if (map && manifest.baseURL && hasPreciseTarget(initialLocator)) {
                     const ok = await new Promise<boolean>(resolve => originalGo(initialLocator, false, resolve));
-                    if (ok && await logicalFocusRef.current.select(initialLocator, container!, map, manifest.baseURL ?? "",
-                        () => new Promise(resolve => originalGo(initialLocator, false, resolve)))) {
+                    if (cancelled) return;
+                    const visible = ok && await logicalFocusRef.current.select(initialLocator, container!, map, manifest.baseURL ?? "",
+                        () => new Promise(resolve => originalGo(initialLocator, false, resolve)));
+                    if (cancelled) return;
+                    if (visible) {
+                        if (chapterSyncRestored) {
+                            saveLocatorLocal(book.id, initialLocator);
+                            storePositionSyncState(book.id, {
+                                revision: chapterSync?.source?.revision ?? undefined,
+                                pending: false,
+                                restored: true,
+                            });
+                            const chapter = chapterSync!.source!.chapter!;
+                            ToastFactory({message: `Synced approximately ${Math.round(chapter.progression * 100)}% through "${chapter.title}" from M4B.`, type: "info"});
+                        }
                         listeners.positionChanged(nav.currentLocator);
+                    } else if (chapterSyncRestored) {
+                        logicalFocusRef.current.clear();
+                        const fallback = fallbackLocator ? resolveStoredLocator(fallbackLocator) : positions[0];
+                        const restored = await new Promise<boolean>(resolve => originalGo(fallback, false, resolve));
+                        if (cancelled) return;
+                        const fallbackVisible = restored && (!hasPreciseTarget(fallback)
+                            || await logicalFocusRef.current.select(fallback, container!, map, manifest.baseURL,
+                                () => new Promise(resolve => originalGo(fallback, false, resolve))));
+                        if (cancelled) return;
+                        if (fallbackVisible) listeners.positionChanged(nav.currentLocator);
+                        else pauseForUnresolvedTarget();
+                        ToastFactory({message: fallbackVisible
+                            ? "Chapter synchronization unavailable. Kept this EPUB's last reading position."
+                            : "Chapter synchronization and restoration failed. Automatic saves remain paused until you choose a reading point.", type: "warning"});
                     } else {
                         pauseForUnresolvedTarget();
                         ToastFactory({message: "The saved passage is not visibly resolved. Automatic saves remain paused until you choose another reading point.", type: "warning"});
